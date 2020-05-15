@@ -8,6 +8,20 @@ To run the compiled code quickly, Jeed loads it into the current JVM process. Si
 
 TODO!
 
+### Security manager
+
+TODO!
+
+### Class loading restrictions
+
+TODO!
+
+### Reloaded classes
+
+Classes from the classpath&mdash;the Java standard library and other libraries we use&mdash;are shared between all code running in the JVM process. Changes in static fields can affect all tasks. This is a severe problem when those static fields refer to threads or thread groups. The standard Kotlin coroutines dispatcher keeps a pool of threads and distributes work among them. In the best case, the pool gets created inside the sandbox and is ruined when that confined task is done; in the worst case, untrusted code gets dispatched to unconfined threads used by Jeed itself.
+
+To give different confined tasks different sets of static variables, we *reload* the problematic library classes, *isolating* the confined tasks' copies from each other. When asked for a class that is set to be isolated, our sandboxed classloader defines a new copy instead of getting the existing `Class` object from the parent classloader. The bytecode for reloaded classes is cached across all tasks for speed, but every confined task gets a different live `Class` based on it. To ensure that confined tasks can be shut down reliably, reloaded classes are subject to the same bytecode transformation (described below) as untrusted classes.
+
 ## Bytecode transformation
 
 The Java `SecurityManager` is an excellent start, preventing untrusted threads/classes from invoking privileged methods, but unfortunately not sufficient to address all concerns.
@@ -24,6 +38,10 @@ Immediately at the beginning of the suspicious catch/finally block, the visitor 
 
 In Java, it is impossible to write a try-catch block that "handles" an exception by directly retrying the try block from the top. In bytecode, however, the handler label for a try-catch block is allowed to be in the protected "try" region. The Java compiler sometimes produces such try-catch entries near synchronized blocks for unclear reasons. Usually they don't cause a problem because no exception ever gets thrown in them, but if one does due to our thread termination, it will be thrown and caught infinitely, freezing or even crashing the JVM!
 
-Clearly that is a problem, so such try-catch entries must be removed entirely. Unfortunately ASM requires that `visitTryCatchBlock` is called before the start, end, and handler labels are visited with `visitLabel`, so `SandboxingMethodVisitor` could not by itself determine whether a try-catch block is bad until it has already been passed along. We therefore do a "preinspection" of the same bytecode with another class visitor that visits methods with `PreviewingMethodVisitor`. This method visitor doesn't pass anything toward a `ClassWriter`; it just records what it's told by the `ClassReader`. It keeps track of the order in which try-catch entries and labels are visited. Once the method has been completely visited, the visitor can cross-reference the try-catch entries with the labels to see which try-catch blocks handle exceptions by jumping back inside the protected region. The indexes of bad try-catch entries are passed to the `SandboxingMethodVisitor`, which removes the offending entries by not forwarding the corresponding `visitTryCatchBlock` calls downstream.
+Clearly that is a problem, so such try-catch entries must be removed entirely. Unfortunately ASM requires that `visitTryCatchBlock` is called before the start, end, and handler labels are visited with `visitLabel`, so `SandboxingMethodVisitor` could not by itself determine whether a try-catch block is bad until it has already been passed along. We therefore do a "preinspection" of the same bytecode with another class visitor that visits methods with `PreviewingMethodVisitor`. This method visitor doesn't pass anything toward a `ClassWriter`; it just records what it's told by the `ClassReader`. It keeps track of the order in which try-catch entries and labels are visited. Once the method has been completely visited, the visitor can cross-reference the try-catch entries with the labels to see which try-catch blocks handle exceptions by jumping back inside the protected region. Fortunately try-catch entries have a specific order in the bytecode, so the entry visited first in one read is also visited first for another read. The indexes of bad try-catch entries are passed to the `SandboxingMethodVisitor`, which removes the offending entries by not forwarding the corresponding `visitTryCatchBlock` calls downstream.
 
 ### Finalizer removal
+
+Objects can override [`finalize`](https://docs.oracle.com/javase/10/docs/api/java/lang/Object.html#finalize()) to perform cleanup before their storage is freed by the garbage collector. This feature is, as the Javadoc says, "inherently problematic." Finalizers run on a dedicated thread outside any of our thread groups, and by the time they run the untrusted object's confined task might have completed and been forgotten by Jeed, so they would allow untrusted code to perform arbitrary operations. They are therefore removed: our sandboxing class visitor simply does not pass `finalize()` methods downstream.
+
+### 
