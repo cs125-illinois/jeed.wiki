@@ -18,9 +18,9 @@ TODO!
 
 ### Reloaded classes
 
-Classes from the classpath&mdash;the Java standard library and other libraries we use&mdash;are shared between all code running in the JVM process. Changes in static fields can affect all tasks. This is a severe problem when those static fields refer to threads or thread groups. The standard Kotlin coroutines dispatcher keeps a pool of threads and distributes work among them. In the best case, the pool gets created inside the sandbox and is ruined when that confined task is done; in the worst case, untrusted code gets dispatched to unconfined threads used by Jeed itself.
+Classes from the classpath&mdash;the Java standard library and other libraries we use&mdash;are shared between all code running in the JVM process. Changes in their static fields can affect all tasks. This is a severe problem when those static fields refer to threads or thread groups. The standard Kotlin coroutines dispatcher keeps a pool of threads and distributes work among them. In the best case, the pool gets created inside a sandbox and is ruined when that confined task is done; in the worst case, untrusted code gets dispatched to unconfined threads used by Jeed itself.
 
-To give different confined tasks different sets of static variables, we *reload* the problematic library classes, *isolating* the confined tasks' copies from each other. When asked for a class that is set to be isolated, our sandboxed classloader defines a new copy instead of getting the existing `Class` object from the parent classloader. The bytecode for reloaded classes is cached across all tasks for speed, but every confined task gets a different live `Class` based on it. To ensure that confined tasks can be shut down reliably, reloaded classes are subject to the same bytecode transformation (described below) as untrusted classes.
+To give different confined tasks independent sets of static variables, we *reload* the problematic library classes, *isolating* the confined tasks' copies from each other. When asked for a class that is set to be isolated, our sandboxed classloader defines a new copy instead of getting the existing `Class` object from the parent classloader. The bytecode for reloaded classes is cached across all tasks for speed, but every confined task gets a different live `Class` based on it. To ensure that confined tasks can be shut down reliably, reloaded classes are subject to the same bytecode transformation (described below) as untrusted classes.
 
 ## Bytecode transformation
 
@@ -42,6 +42,12 @@ Clearly that is a problem, so such try-catch entries must be removed entirely. U
 
 ### Finalizer removal
 
-Objects can override [`finalize`](https://docs.oracle.com/javase/10/docs/api/java/lang/Object.html#finalize()) to perform cleanup before their storage is freed by the garbage collector. This feature is, as the Javadoc says, "inherently problematic." Finalizers run on a dedicated thread outside any of our thread groups, and by the time they run the untrusted object's confined task might have completed and been forgotten by Jeed, so they would allow untrusted code to perform arbitrary operations. They are therefore removed: our sandboxing class visitor simply does not pass `finalize()` methods downstream.
+Objects can override [`finalize`](https://docs.oracle.com/javase/10/docs/api/java/lang/Object.html#finalize()) to perform final cleanup before their storage is freed by the garbage collector. This feature is, as the Javadoc now says, "inherently problematic." Finalizers run on a dedicated thread outside any of our thread groups, and by the time they run the untrusted object's confined task might have completed and been forgotten by Jeed, so they would allow untrusted code to perform arbitrary operations. They are therefore removed: our sandboxing class visitor simply does not pass `finalize()` methods downstream.
 
-### 
+### Monitor isolation
+
+Every Java object has an associated *monitor* that can be used for locking/synchronization with synchronized blocks. Since many objects, particularly `Class` objects, are accessible by all confined tasks, synchronization is another way for tasks to interact with each other even when they should be independent. More concerningly, the `monitorenter` bytecode instruction used to enter a synchronized block cannot be interrupted by calling `stop` on the thread if it is waiting for the monitor to become available.
+
+We therefore must rewrite uses of objects' intrinsic monitors to use task-specific monitors in a way that can be terminated by thread death. Our `MonitorIsolatingMethodVisitor`, which `SandboxingMethodVisitor` derives from, transforms `monitorenter` and `monitorexit` instructions into calls to the `enterMonitor` and `exitMonitor` functions of our `RewriteBytecode` object. These functions simulate those JVM instructions using a [`ReentrantLock`](https://docs.oracle.com/javase/10/docs/api/java/util/concurrent/locks/ReentrantLock.html). Each monitor object in each sandbox is mapped to a different `ReentrantLock`, so different confined tasks cannot interfere with each other's synchronization.
+
+There are five synchronization-related methods defined on [`Object`](https://docs.oracle.com/javase/10/docs/api/java/lang/Object.html), all of which rely on the current thread owning that object's intrinsic monitor.
